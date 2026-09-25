@@ -1,0 +1,36 @@
+{
+  "metadata": {
+    "document_id": "DOC-CARD-CATALOG-2024",
+    "document_version": "2024.01",
+    "title": "Danh mục sản phẩm thẻ năm 2024",
+    "document_type": "product_terms",
+    "domain": ["card"],
+    "language": "vi",
+    "market": "VN",
+    "status": "active",
+    "effective_from": "2024-01-01",
+    "effective_to": null,
+    "source_uri": "https://example.test/banking/cards-2024",
+    "source_system": "document_management",
+    "product_family": "card",
+    "customer_segment": ["individual"],
+    "channel": ["mobile_banking", "branch"],
+    "service_scope": ["eligibility", "limit"],
+    "currency": ["VND"],
+    "access_level": "public"
+  },
+  "chunks": [
+    {
+      "chunk_id": "DOC-CARD-CATALOG-2024:2024.01:0000",
+      "content": "Danh mục năm 2024 gồm thẻ thanh toán nội địa, thẻ ghi nợ quốc tế và thẻ tín dụng dành cho khách hàng cá nhân.",
+      "chunk_index": 0,
+      "section_path": ["Danh mục sản phẩm thẻ"]
+    },
+    {
+      "chunk_id": "DOC-CARD-CATALOG-2024:2024.01:0001",
+      "content": "Thẻ ghi nợ quốc tế có thể sử dụng tại ATM, POS và các kênh thanh toán trực tuyến theo hạn mức quy định.",
+      "chunk_index": 1,
+      "section_path": ["Thẻ ghi nợ quốc tế"]
+    }
+  ]
+}

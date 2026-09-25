@@ -1,0 +1,720 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from datetime import date, datetime
+from time import monotonic
+from typing import Any
+
+from pymilvus import DataType, MilvusClient
+
+from app.repos.vector_repository import (
+    VectorRecord,
+    VectorSearchResult,
+    _lexical_score,
+)
+from app.schemas.metadata import MetadataFilter
+
+logger = logging.getLogger("app.vector_repository")
+
+ARRAY_METADATA_FIELDS = {
+    "domain",
+    "customer_segment",
+    "channel",
+    "transaction_type",
+    "service_scope",
+    "currency",
+    "region",
+    "regulatory_scope",
+}
+
+
+class MilvusVectorRepository:
+    """Milvus vector repository with GPU_CAGRA/cuVS support.
+
+    MilvusClient is synchronous, so calls are moved to worker threads to keep
+    FastAPI's async event loop responsive.
+    """
+
+    def __init__(
+        self,
+        uri: str,
+        token: str | None,
+        collection: str,
+        vector_size: int,
+        index_type: str,
+        metric_type: str,
+        gpu_search_width: int = 8,
+        gpu_itopk_size: int = 128,
+        gpu_nprobe: int = 32,
+        metadata_cache_ttl_seconds: float = 30.0,
+    ) -> None:
+        if index_type.startswith("GPU_") and metric_type == "COSINE":
+            raise ValueError(
+                "Milvus GPU indexes do not support COSINE; use normalized vectors with IP."
+            )
+
+        self.uri = uri
+        self.token = token
+        self.client: MilvusClient | None = None
+        self.collection = collection
+        self.vector_size = vector_size
+        self.index_type = index_type
+        self.metric_type = metric_type
+        self.gpu_search_width = gpu_search_width
+        self.gpu_itopk_size = gpu_itopk_size
+        self.gpu_nprobe = gpu_nprobe
+        self.metadata_cache_ttl_seconds = max(0.0, metadata_cache_ttl_seconds)
+        self._ready = False
+        self._ready_lock = threading.Lock()
+        self._keyword_rows: list[dict[str, Any]] | None = None
+        self._keyword_rows_cached_at = 0.0
+        self._keyword_rows_lock = threading.Lock()
+        self._institutions: list[dict[str, str]] | None = None
+        self._institutions_cached_at = 0.0
+        self._institutions_lock = threading.Lock()
+
+    def _get_client(self) -> MilvusClient:
+        if self.client is None:
+            client_kwargs: dict[str, Any] = {"uri": self.uri}
+            if self.token:
+                client_kwargs["token"] = self.token
+            self.client = MilvusClient(**client_kwargs)
+        return self.client
+
+    async def _ensure_ready(self) -> None:
+        if self._ready:
+            return
+        await asyncio.to_thread(self._ensure_ready_sync)
+
+    def _ensure_ready_sync(self) -> None:
+        if self._ready:
+            return
+        with self._ready_lock:
+            if self._ready:
+                return
+            client = self._get_client()
+            if not client.has_collection(collection_name=self.collection):
+                schema = self._build_schema()
+                index_params = self._build_index_params()
+                client.create_collection(
+                    collection_name=self.collection,
+                    schema=schema,
+                    index_params=index_params,
+                )
+            else:
+                client.load_collection(collection_name=self.collection)
+            self._ready = True
+
+    def _build_schema(self):
+        schema = MilvusClient.create_schema(
+            auto_id=False,
+            enable_dynamic_field=False,
+        )
+        schema.add_field(
+            field_name="chunk_id",
+            datatype=DataType.VARCHAR,
+            max_length=512,
+            is_primary=True,
+        )
+        schema.add_field(
+            field_name="document_id",
+            datatype=DataType.VARCHAR,
+            max_length=256,
+        )
+        schema.add_field(
+            field_name="document_version",
+            datatype=DataType.VARCHAR,
+            max_length=128,
+        )
+        schema.add_field(
+            field_name="content",
+            datatype=DataType.VARCHAR,
+            max_length=65535,
+        )
+        schema.add_field(field_name="metadata", datatype=DataType.JSON)
+        schema.add_field(field_name="effective_from_ordinal", datatype=DataType.INT64)
+        schema.add_field(field_name="effective_to_ordinal", datatype=DataType.INT64)
+        schema.add_field(
+            field_name="vector",
+            datatype=DataType.FLOAT_VECTOR,
+            dim=self.vector_size,
+        )
+        return schema
+
+    def _build_index_params(self):
+        index_params = MilvusClient.prepare_index_params()
+        params: dict[str, Any] = {}
+        if self.index_type == "GPU_CAGRA":
+            params = {
+                "intermediate_graph_degree": 64,
+                "graph_degree": 32,
+                "build_algo": "IVF_PQ",
+                "cache_dataset_on_device": "true",
+                "adapt_for_cpu": "false",
+            }
+        elif self.index_type == "GPU_IVF_FLAT":
+            params = {"nlist": 1024}
+        elif self.index_type == "HNSW":
+            params = {"M": 16, "efConstruction": 200}
+
+        index_params.add_index(
+            field_name="vector",
+            index_type=self.index_type,
+            index_name="vector_index",
+            metric_type=self.metric_type,
+            params=params,
+        )
+        return index_params
+
+    @staticmethod
+    def _json_safe(value: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+    @staticmethod
+    def _ordinal(value: Any) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, datetime):
+            return value.date().toordinal()
+        if isinstance(value, date):
+            return value.toordinal()
+        try:
+            return date.fromisoformat(str(value)[:10]).toordinal()
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _literal(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    def _query_all_sync(
+        self,
+        client: MilvusClient,
+        *,
+        output_fields: list[str],
+        filter_expression: str = "",
+        batch_size: int = 2048,
+    ) -> list[dict[str, Any]]:
+        """Read a collection through Milvus' paged iterator.
+
+        The old ``query(limit=16384)`` silently truncated catalogs and lexical
+        retrieval once the corpus crossed that boundary. Keep a compatibility
+        fallback for older Milvus servers, but prefer query_iterator so callers
+        see the complete corpus.
+        """
+
+        iterator_factory = getattr(client, "query_iterator", None)
+        if not callable(iterator_factory):
+            return client.query(
+                collection_name=self.collection,
+                filter=filter_expression,
+                output_fields=output_fields,
+                limit=16384,
+            )
+        iterator = iterator_factory(
+            collection_name=self.collection,
+            batch_size=batch_size,
+            limit=-1,
+            filter=filter_expression,
+            output_fields=output_fields,
+        )
+        rows: list[dict[str, Any]] = []
+        try:
+            while True:
+                next_batch = getattr(iterator, "next", None)
+                batch = next_batch() if callable(next_batch) else next(iterator, [])
+                if not batch:
+                    break
+                rows.extend(batch)
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
+        return rows
+
+    def _filter_condition(self, item: MetadataFilter) -> str:
+        if item.field == "effective_from":
+            field = "effective_from_ordinal"
+            value = self._ordinal(item.value)
+        elif item.field == "effective_to":
+            field = "effective_to_ordinal"
+            value = self._ordinal(item.value)
+        else:
+            field = f'metadata["{item.field}"]'
+            value = item.value
+
+        if item.field in ARRAY_METADATA_FIELDS:
+            if item.operator in {"eq", "contains"}:
+                return f"json_contains({field}, {self._literal(value)})"
+            if item.operator == "in":
+                values = value if isinstance(value, list) else [value]
+                return f"json_contains_any({field}, {self._literal(values)})"
+
+        if item.operator == "eq":
+            return f"{field} == {self._literal(value)}"
+        if item.operator == "in":
+            values = value if isinstance(value, list) else [value]
+            return f"{field} in {self._literal(values)}"
+        if item.operator == "gte":
+            return f"{field} >= {self._literal(value)}"
+        if item.operator == "lte":
+            return f"{field} <= {self._literal(value)}"
+        if item.operator == "contains":
+            return f"{field} == {self._literal(value)}"
+        raise ValueError(f"Unsupported metadata filter operator: {item.operator}")
+
+    def _build_filter(self, filters: list[MetadataFilter], as_of_date: date | None) -> str:
+        conditions = [self._filter_condition(item) for item in filters]
+        if as_of_date is not None:
+            ordinal = as_of_date.toordinal()
+            conditions.extend(
+                [
+                    f"effective_from_ordinal <= {ordinal}",
+                    f"(effective_to_ordinal == 0 or effective_to_ordinal >= {ordinal})",
+                ]
+            )
+        return " and ".join(f"({condition})" for condition in conditions)
+
+    @staticmethod
+    def _normalize(vector: list[float]) -> list[float]:
+        norm = sum(value * value for value in vector) ** 0.5
+        return [value / norm for value in vector] if norm else vector
+
+    def _search_params(self, limit: int) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if self.index_type == "GPU_CAGRA":
+            itopk_size = 1
+            while itopk_size < max(self.gpu_itopk_size, limit):
+                itopk_size *= 2
+            params = {
+                "itopk_size": itopk_size,
+                "search_width": self.gpu_search_width,
+                "min_iterations": 0,
+                "max_iterations": 0,
+                "team_size": 0,
+            }
+        elif self.index_type == "GPU_IVF_FLAT":
+            params = {"nprobe": min(self.gpu_nprobe, max(1, limit))}
+        return {"metric_type": self.metric_type, "params": params}
+
+    def _upsert_sync(self, records: list[VectorRecord]) -> None:
+        rows = []
+        for record in records:
+            metadata = self._json_safe(record.metadata)
+            rows.append(
+                {
+                    "chunk_id": record.chunk_id,
+                    "document_id": record.document_id,
+                    "document_version": str(metadata.get("document_version", "")),
+                    "content": record.content,
+                    "metadata": metadata,
+                    "effective_from_ordinal": self._ordinal(metadata.get("effective_from")),
+                    "effective_to_ordinal": self._ordinal(metadata.get("effective_to")),
+                    "vector": self._normalize(record.vector),
+                }
+            )
+        if rows:
+            client = self._get_client()
+            client.upsert(collection_name=self.collection, data=rows)
+            client.flush(collection_name=self.collection)
+            with self._keyword_rows_lock:
+                self._keyword_rows = None
+                self._keyword_rows_cached_at = 0.0
+            with self._institutions_lock:
+                self._institutions = None
+                self._institutions_cached_at = 0.0
+
+    async def upsert(self, records: list[VectorRecord]) -> None:
+        await self._ensure_ready()
+        await asyncio.to_thread(self._upsert_sync, records)
+
+    def _delete_document_sync(self, document_id: str, document_version: str) -> None:
+        expression = (
+            f"document_id == {self._literal(document_id)} and "
+            f"document_version == {self._literal(document_version)}"
+        )
+        client = self._get_client()
+        client.delete(collection_name=self.collection, filter=expression)
+        client.flush(collection_name=self.collection)
+        with self._keyword_rows_lock:
+            self._keyword_rows = None
+            self._keyword_rows_cached_at = 0.0
+        with self._institutions_lock:
+            self._institutions = None
+            self._institutions_cached_at = 0.0
+
+    async def delete_document(self, document_id: str, document_version: str) -> None:
+        await self._ensure_ready()
+        await asyncio.to_thread(self._delete_document_sync, document_id, document_version)
+
+    def _search_sync(
+        self,
+        vector: list[float],
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None,
+    ) -> list[VectorSearchResult]:
+        client = self._get_client()
+
+        # Milvus GPU_IVF_FLAT in the deployed Milvus version does not apply
+        # JSON-path predicates reliably during ANN search: the call succeeds,
+        # but hits can still come from unrelated metadata scopes. For a
+        # business-filtered query, use Milvus' scalar query to get the exact
+        # eligible rows and calculate IP against their already-normalized
+        # vectors locally. The corpus is only ~5k chunks, so this keeps the
+        # filter correct while remaining cheap; unfiltered searches retain the
+        # fast GPU ANN path.
+        meaningful_filters = [
+            item
+            for item in filters
+            if item.field != "status" or item.operator != "eq" or item.value != "active"
+        ]
+        if meaningful_filters or as_of_date is not None:
+            return self._exact_filtered_search_sync(
+                client=client,
+                vector=vector,
+                filters=filters,
+                limit=limit,
+                as_of_date=as_of_date,
+            )
+
+        hits = client.search(
+            collection_name=self.collection,
+            data=[self._normalize(vector)],
+            anns_field="vector",
+            filter=self._build_filter(filters, as_of_date),
+            limit=limit,
+            output_fields=[
+                "chunk_id",
+                "document_id",
+                "document_version",
+                "content",
+                "metadata",
+            ],
+            search_params=self._search_params(limit),
+        )
+        results: list[VectorSearchResult] = []
+        for hit in hits[0] if hits else []:
+            entity = hit.get("entity", {})
+            chunk_id = str(hit.get("id") or entity.get("chunk_id"))
+            results.append(
+                VectorSearchResult(
+                    chunk_id=chunk_id,
+                    document_id=str(entity.get("document_id", "")),
+                    content=str(entity.get("content", "")),
+                    metadata=entity.get("metadata", {}),
+                    score=float(hit.get("distance", hit.get("score", 0.0))),
+                )
+            )
+        return results
+
+    def _exact_filtered_search_sync(
+        self,
+        *,
+        client: MilvusClient,
+        vector: list[float],
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None,
+    ) -> list[VectorSearchResult]:
+        rows = self._query_all_sync(
+            client,
+            filter_expression=self._build_filter(filters, as_of_date),
+            output_fields=[
+                "chunk_id",
+                "document_id",
+                "document_version",
+                "content",
+                "metadata",
+                "vector",
+            ],
+        )
+        query_vector = self._normalize(vector)
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            row_vector = row.get("vector") or []
+            if len(row_vector) != len(query_vector):
+                continue
+            score = sum(left * right for left, right in zip(query_vector, row_vector))
+            scored.append((score, row))
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        results: list[VectorSearchResult] = []
+        for score, row in scored[:limit]:
+            results.append(
+                VectorSearchResult(
+                    chunk_id=str(row.get("chunk_id", "")),
+                    document_id=str(row.get("document_id", "")),
+                    content=str(row.get("content", "")),
+                    metadata=row.get("metadata") or {},
+                    score=float(score),
+                )
+            )
+        return results
+
+    async def search(
+        self,
+        vector: list[float],
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None = None,
+    ) -> list[VectorSearchResult]:
+        await self._ensure_ready()
+        return await asyncio.to_thread(
+            self._search_sync,
+            vector,
+            filters,
+            limit,
+            as_of_date,
+        )
+
+    def _keyword_search_sync(
+        self,
+        query: str,
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None,
+    ) -> list[VectorSearchResult]:
+        client = self._get_client()
+        # Milvus scalar query is relatively expensive and the previous code
+        # transferred the whole corpus on every request. Cache the lexical
+        # rows in the process; ingestion invalidates this cache. Filtering is
+        # applied locally so institution/date scoped queries remain correct.
+        with self._keyword_rows_lock:
+            rows = self._keyword_rows
+            cached_at = self._keyword_rows_cached_at
+        cache_fresh = (
+            rows is not None
+            and (
+                self.metadata_cache_ttl_seconds == 0.0
+                or monotonic() - cached_at < self.metadata_cache_ttl_seconds
+            )
+        )
+        if not cache_fresh:
+            logger.debug("keyword_rows_cache_refresh collection=%s", self.collection)
+            loaded_rows = self._query_all_sync(
+                client,
+                filter_expression="",
+                output_fields=[
+                    "chunk_id",
+                    "document_id",
+                    "document_version",
+                    "content",
+                    "metadata",
+                ],
+            )
+            with self._keyword_rows_lock:
+                if not self._keyword_rows or not cache_fresh:
+                    self._keyword_rows = loaded_rows
+                    self._keyword_rows_cached_at = monotonic()
+                rows = self._keyword_rows
+
+        rows = [
+            row
+            for row in rows
+            if self._row_matches_filters(row, filters, as_of_date)
+        ]
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            metadata = row.get("metadata") or {}
+            score = _lexical_score(query, str(row.get("content", "")), metadata)
+            if score > 0.0:
+                scored.append((score, row))
+        scored.sort(key=lambda item: (-item[0], str(item[1].get("chunk_id", ""))))
+        return [
+            VectorSearchResult(
+                chunk_id=str(row.get("chunk_id", "")),
+                document_id=str(row.get("document_id", "")),
+                content=str(row.get("content", "")),
+                metadata=row.get("metadata") or {},
+                score=float(score),
+            )
+            for score, row in scored[:limit]
+        ]
+
+    def _row_matches_filters(
+        self,
+        row: dict[str, Any],
+        filters: list[MetadataFilter],
+        as_of_date: date | None,
+    ) -> bool:
+        metadata = row.get("metadata") or {}
+        if as_of_date is not None:
+            ordinal = as_of_date.toordinal()
+            effective_from = self._ordinal(metadata.get("effective_from"))
+            effective_to = self._ordinal(metadata.get("effective_to"))
+            if effective_from > ordinal or (effective_to and effective_to < ordinal):
+                return False
+
+        for item in filters:
+            actual = metadata.get(item.field)
+            expected = item.value if isinstance(item.value, list) else [item.value]
+            actual_values = actual if isinstance(actual, list) else [actual]
+            actual_norm = {str(value).casefold() for value in actual_values}
+            expected_norm = {str(value).casefold() for value in expected}
+            if item.operator in {"eq", "in", "contains"}:
+                if not actual_norm & expected_norm:
+                    return False
+            if item.operator in {"gte", "lte"}:
+                try:
+                    actual_number = float(actual)
+                    expected_number = float(item.value)
+                except (TypeError, ValueError):
+                    return False
+                if item.operator == "gte" and actual_number < expected_number:
+                    return False
+                if item.operator == "lte" and actual_number > expected_number:
+                    return False
+        return True
+
+    async def keyword_search(
+        self,
+        query: str,
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None = None,
+    ) -> list[VectorSearchResult]:
+        await self._ensure_ready()
+        return await asyncio.to_thread(
+            self._keyword_search_sync,
+            query,
+            filters,
+            limit,
+            as_of_date,
+        )
+
+    def _expand_neighbors_sync(
+        self,
+        seed_chunk_ids: list[str],
+        radius: int,
+        limit: int,
+    ) -> list[VectorSearchResult]:
+        if not seed_chunk_ids or radius <= 0 or limit <= 0:
+            return []
+        client = self._get_client()
+        seed_literal = json.dumps(seed_chunk_ids, ensure_ascii=False)
+        seed_rows = client.query(
+            collection_name=self.collection,
+            filter=f"chunk_id in {seed_literal}",
+            output_fields=["chunk_id", "document_id", "metadata", "content"],
+            limit=len(seed_chunk_ids),
+        )
+        seed_positions: dict[tuple[str, int], int] = {}
+        document_ids: set[str] = set()
+        for rank, row in enumerate(seed_rows):
+            metadata = row.get("metadata") or {}
+            try:
+                chunk_index = int(metadata.get("chunk_index"))
+            except (TypeError, ValueError):
+                continue
+            document_id = str(row.get("document_id", ""))
+            if not document_id:
+                continue
+            seed_positions[(document_id, chunk_index)] = rank
+            document_ids.add(document_id)
+
+        if not document_ids:
+            return []
+        document_literal = json.dumps(sorted(document_ids), ensure_ascii=False)
+        rows = client.query(
+            collection_name=self.collection,
+            filter=f"document_id in {document_literal}",
+            output_fields=["chunk_id", "document_id", "metadata", "content"],
+            limit=min(16384, max(limit * 4, 1000)),
+        )
+        ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+        for row in rows:
+            metadata = row.get("metadata") or {}
+            try:
+                chunk_index = int(metadata.get("chunk_index"))
+            except (TypeError, ValueError):
+                continue
+            document_id = str(row.get("document_id", ""))
+            matching_ranks = [
+                rank
+                for (seed_document, seed_index), rank in seed_positions.items()
+                if seed_document == document_id and abs(chunk_index - seed_index) <= radius
+            ]
+            if not matching_ranks:
+                continue
+            ranked.append(
+                (
+                    min(matching_ranks),
+                    chunk_index,
+                    str(row.get("chunk_id", "")),
+                    row,
+                )
+            )
+        ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [
+            VectorSearchResult(
+                chunk_id=chunk_id,
+                document_id=str(row.get("document_id", "")),
+                content=str(row.get("content", "")),
+                metadata=row.get("metadata") or {},
+                score=0.0,
+            )
+            for _, _, chunk_id, row in ranked[:limit]
+        ]
+
+    async def expand_neighbors(
+        self,
+        seed_chunk_ids: list[str],
+        radius: int,
+        limit: int,
+    ) -> list[VectorSearchResult]:
+        await self._ensure_ready()
+        return await asyncio.to_thread(
+            self._expand_neighbors_sync,
+            seed_chunk_ids,
+            radius,
+            limit,
+        )
+
+    def _list_institutions_sync(self) -> list[dict[str, str]]:
+        client = self._get_client()
+        rows = self._query_all_sync(
+            client,
+            filter_expression="",
+            output_fields=["metadata"],
+        )
+        values: dict[str, dict[str, str]] = {}
+        for row in rows:
+            metadata = row.get("metadata") or {}
+            institution_id = str(metadata.get("institution_id") or "").strip()
+            if not institution_id or institution_id == "unknown":
+                continue
+            entry = values.setdefault(
+                institution_id,
+                {
+                    "name": str(metadata.get("institution_name") or institution_id),
+                    "institution_type": "unknown",
+                },
+            )
+            kind = str(metadata.get("institution_type") or "unknown").strip()
+            if kind != "unknown":
+                entry["institution_type"] = kind
+        return [
+            {"id": institution_id, **values[institution_id]}
+            for institution_id in sorted(values)
+        ]
+
+    async def list_institutions(self) -> list[dict[str, str]]:
+        await self._ensure_ready()
+        with self._institutions_lock:
+            cached = self._institutions
+            cached_at = self._institutions_cached_at
+        if cached is not None and (
+            self.metadata_cache_ttl_seconds == 0.0
+            or monotonic() - cached_at < self.metadata_cache_ttl_seconds
+        ):
+            logger.debug("institutions_cache_hit collection=%s", self.collection)
+            return [dict(item) for item in cached]
+        institutions = await asyncio.to_thread(self._list_institutions_sync)
+        with self._institutions_lock:
+            self._institutions = institutions
+            self._institutions_cached_at = monotonic()
+        return [dict(item) for item in institutions]

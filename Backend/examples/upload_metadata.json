@@ -1,0 +1,19 @@
+{
+  "document_id": "DOC-CARD-UPLOAD-2024",
+  "document_version": "2024.01",
+  "title": "Danh mục sản phẩm thẻ upload thử nghiệm",
+  "document_type": "product_terms",
+  "domain": ["card"],
+  "language": "vi",
+  "market": "VN",
+  "status": "active",
+  "effective_from": "2024-01-01",
+  "effective_to": null,
+  "source_system": "upload_api",
+  "product_family": "card",
+  "customer_segment": ["individual"],
+  "channel": ["mobile_banking", "branch"],
+  "service_scope": ["eligibility", "limit"],
+  "currency": ["VND"],
+  "access_level": "public"
+}

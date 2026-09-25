@@ -1,0 +1,51 @@
+# Local environment files. Commit the example templates instead.
+.env
+.env.*
+!.env.example
+Backend/.env
+Frontend/.env
+
+# Runtime data and downloaded model caches (Docker recreates these).
+/cache/
+/model-server/vllm-cache/
+**/__pycache__/
+*.py[cod]
+/Backend/.venv/
+/Backend/banking_rag_backend.egg-info/
+
+# Frontend dependencies and build output.
+/Frontend/node_modules/
+/Frontend/.next/
+/Frontend/out/
+/Frontend/build/
+/Frontend/coverage/
+/Frontend/*.tsbuildinfo
+
+# Local corpora, evaluation artifacts, and generated reports.
+/banking_docs/
+/Backend/data/
+/Backend/evals/
+/Backend/reports/
+/reports/
+
+# Large local model weights and Hugging Face download metadata.
+*.safetensors
+**/.cache/
+
+# Local recordings and transfer archive.
+*.mp4
+/video_edits/
+/banking-rag-transfer.zip
+
+# Local coding-agent settings; they are not needed to run the app.
+/.agents/
+/.codex/
+/Frontend/.claude/
+
+# Common local caches and OS files.
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+*.log
+*.pem
+*.key

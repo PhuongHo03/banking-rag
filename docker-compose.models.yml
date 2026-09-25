@@ -1,0 +1,198 @@
+name: banking-rag-models
+
+services:
+  model-llm:
+    build:
+      context: ./model-server/remote-sglang-qwen36-90token
+      args:
+        SGLANG_IMAGE: lmsysorg/sglang@sha256:44abe1937f1f55f38fc175399a885d0db3a16adac9fe903f8643491b30e40b09
+    image: spark-qwen36:local
+    container_name: banking-rag-model-llm
+    entrypoint: ["python3", "-m", "sglang.launch_server"]
+    command:
+      - --model-path
+      - nvidia/Qwen3.6-35B-A3B-NVFP4
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --trust-remote-code
+      - --reasoning-parser
+      - qwen3
+      - --tool-call-parser
+      - qwen3_coder
+      - --context-length
+      - "131072"
+      - --max-running-requests
+      - "32"
+      - --max-total-tokens
+      - "1000000"
+      - --max-mamba-cache-size
+      - "64"
+      - --mem-fraction-static
+      - "0.85"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 3}'
+      - --speculative-algorithm
+      - DFLASH
+      - --speculative-draft-model-path
+      - z-lab/Qwen3.6-35B-A3B-DFlash
+      - --speculative-draft-model-quantization
+      - unquant
+      - --speculative-dflash-block-size
+      - "8"
+      - --speculative-draft-window-size
+      - "4096"
+      - --speculative-draft-attention-backend
+      - flashinfer
+      - --cuda-graph-max-bs-decode
+      - "32"
+      # Match the effective seed reported by the long-running server-178
+      # instance, whose command line was started without an explicit seed.
+      - --random-seed
+      - "${SGLANG_RANDOM_SEED:-999751739}"
+    environment:
+      HF_HUB_OFFLINE: "0"
+      HF_HOME: /root/.cache/huggingface
+      TRANSFORMERS_OFFLINE: "0"
+      TOKENIZERS_PARALLELISM: "false"
+      SGLANG_ENABLE_OVERLAP_PLAN_STREAM: "1"
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    volumes:
+      - ./cache/huggingface:/root/.cache/huggingface
+    ports:
+      - "127.0.0.1:8027:8000"
+    gpus: all
+    ipc: host
+    privileged: true
+    shm_size: "64gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c
+          "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 20s
+      timeout: 5s
+      retries: 30
+      start_period: 900s
+    networks:
+      banking-rag:
+        aliases:
+          - model-llm
+
+  model-embedding:
+    image: vllm/vllm-openai:latest
+    container_name: banking-rag-model-embedding
+    entrypoint: ["vllm"]
+    command:
+      - serve
+      - Qwen/Qwen3-Embedding-0.6B
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --served-model-name
+      - qwen3-embedding-0.6b
+      - --runner
+      - pooling
+      - --convert
+      - embed
+      - --pooler-config
+      - '{"pooling_type":"LAST"}'
+      - --dtype
+      - auto
+      - --max-model-len
+      - "2048"
+      - --max-num-seqs
+      - "32"
+      - --gpu-memory-utilization
+      - "0.05"
+    environment:
+      HF_HUB_OFFLINE: "0"
+      HF_HOME: /root/.cache/huggingface
+      TOKENIZERS_PARALLELISM: "false"
+    volumes:
+      - ./cache/huggingface:/root/.cache/huggingface
+      - ./model-server/vllm-cache:/root/.cache/vllm
+    ports:
+      - "127.0.0.1:8017:8000"
+    gpus: all
+    ipc: host
+    shm_size: "4gb"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c
+          "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 20s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    networks:
+      banking-rag:
+        aliases:
+          - model-embedding
+
+  model-reranker:
+    image: vllm/vllm-openai:latest
+    container_name: banking-rag-model-reranker
+    entrypoint: ["python3"]
+    command: ["/app/reranker_gateway.py"]
+    environment:
+      RERANKER_MODEL_ID: Qwen/Qwen3-Reranker-0.6B
+      RERANKER_MAX_LENGTH: "2048"
+      RERANKER_GPU_MEMORY_UTILIZATION: "0.05"
+      # Allow vLLM micro-batching across simultaneous rerank requests.
+      # The gateway batches at most this many HTTP requests per engine call.
+      RERANKER_MAX_CONCURRENCY: "8"
+      RERANKER_BATCH_WINDOW_MS: "8"
+      RERANKER_QUEUE_POLICY_VERSION: "v2"
+      RERANKER_MAX_QUEUE_SIZE: "64"
+      # Keep a microbatch below the backend's 6s degraded-fallback budget
+      # under interactive bursts. A 60-pair batch measured just over 6s on
+      # the shared GPU; two 20-pair requests (40 pairs) preserve batching
+      # without turning the optional reranker into a timeout storm.
+      RERANKER_MAX_BATCH_PAIRS: "40"
+      RERANKER_PORT: "8000"
+      HF_HUB_OFFLINE: "0"
+      HF_HOME: /root/.cache/huggingface
+      TOKENIZERS_PARALLELISM: "false"
+    volumes:
+      - ./model-server/reranker_gateway.py:/app/reranker_gateway.py:ro
+      - ./cache/huggingface:/root/.cache/huggingface
+      - ./model-server/vllm-cache:/root/.cache/vllm
+    ports:
+      - "127.0.0.1:8018:8000"
+    gpus: all
+    ipc: host
+    shm_size: "4gb"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c
+          "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 20s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    networks:
+      banking-rag:
+        aliases:
+          - model-reranker
+
+networks:
+  banking-rag:
+    external: true
+    name: banking-rag
