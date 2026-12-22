@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     embedding_api_key: str | None = None
     embedding_model: str | None = None
     embedding_dimension: int = Field(default=384, ge=8)
+    # Text placed before a question, never before a document. Qwen3-Embedding
+    # was trained with such an instruction on the query side only.
+    embedding_query_prefix: str = ""
 
     reranker_provider: Literal["local", "http"] = "local"
     reranker_base_url: str | None = None
@@ -104,6 +107,11 @@ class Settings(BaseSettings):
     # hybrid/fusion path when only a small reranked head is used downstream.
     candidate_k: int = Field(default=300, ge=1, le=2000)
     rerank_candidate_k: int = Field(default=20, ge=1, le=500)
+    # The reranker always scores evidence for the "is there an answer" gate.
+    # Letting it also reorder the hybrid list lowered nDCG@10 from 0.791 to
+    # 0.767 on 236 Vietnamese legal questions with Qwen3-Reranker-0.6B, so the
+    # hybrid order is kept. Turn this on for a stronger reranker, after measuring.
+    rerank_reorders_candidates: bool = False
     # Broad/comparison plans need a wider reranked head so one strong document
     # cannot hide evidence for another target. This is still bounded to keep
     # the interactive request within its latency budget.

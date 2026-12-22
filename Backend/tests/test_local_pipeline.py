@@ -610,6 +610,56 @@ async def test_reranker_failure_keeps_retrieved_evidence_degraded() -> None:
     assert service._has_relevant_evidence(retrieval)
 
 
+class ReversingReranker:
+    async def rerank(self, question, chunks):
+        for score, chunk in enumerate(chunks, start=1):
+            chunk.rerank_score = score / len(chunks)
+        return sorted(chunks, key=lambda chunk: -chunk.rerank_score)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reorders", [False, True])
+async def test_reranker_scores_evidence_and_reorders_only_when_asked(reorders: bool) -> None:
+    embedding = HashEmbeddingProvider(64)
+    repository = InMemoryVectorRepository()
+    for name, content in (
+        ("a", "Phí chuyển khoản nội bộ là miễn phí."),
+        ("b", "Phí thường niên của thẻ."),
+        ("c", "Giờ làm việc của chi nhánh."),
+    ):
+        await repository.upsert(
+            [
+                VectorRecord(
+                    chunk_id=f"{name}:0",
+                    document_id=name,
+                    content=content,
+                    metadata={"status": "active"},
+                    vector=await embedding.embed(content),
+                )
+            ]
+        )
+    service = RagService(
+        settings=Settings(embedding_dimension=64, rerank_reorders_candidates=reorders),
+        llm=RetrievalPlanner(),
+        embedding=embedding,
+        reranker=ReversingReranker(),
+        vector_repository=repository,
+    )
+
+    retrieval = await service._retrieve(
+        RagQueryRequest(question="phí chuyển khoản"),
+        question="phí chuyển khoản",
+        understanding=await service._understand_query("phí chuyển khoản", ""),
+    )
+
+    hybrid = [item.chunk_id for item in retrieval.candidates]
+    assert len(hybrid) == 3
+    ranked = [chunk.chunk_id for chunk in retrieval.ranked_chunks]
+    assert ranked == (hybrid[::-1] if reorders else hybrid)
+    assert max(chunk.rerank_score for chunk in retrieval.ranked_chunks) == 1.0
+    assert retrieval.rerank_status == "ok"
+
+
 @pytest.mark.asyncio
 async def test_persistence_retries_on_a_fresh_operation_without_answer_deadline() -> None:
     service = RagService(

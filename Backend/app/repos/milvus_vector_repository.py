@@ -4,17 +4,15 @@ import asyncio
 import json
 import logging
 import threading
+from dataclasses import dataclass
 from datetime import date, datetime
 from time import monotonic
 from typing import Any
 
 from pymilvus import DataType, MilvusClient
 
-from app.repos.vector_repository import (
-    VectorRecord,
-    VectorSearchResult,
-    _lexical_score,
-)
+from app.repos.keyword_index import KeywordIndex
+from app.repos.vector_repository import VectorRecord, VectorSearchResult
 from app.schemas.metadata import MetadataFilter
 
 logger = logging.getLogger("app.vector_repository")
@@ -29,6 +27,22 @@ ARRAY_METADATA_FIELDS = {
     "region",
     "regulatory_scope",
 }
+
+
+# Reload the corpus after this many unchanged checks even when the counters agree.
+_MAX_CHECKS = 20
+
+
+@dataclass(frozen=True)
+class _Corpus:
+    """One consistent read of the collection, shared by every question."""
+
+    index: KeywordIndex
+    institutions: list[dict[str, str]]
+    fingerprint: tuple[int, int] | None
+    loaded_at: float
+    chunks: dict[str, dict[str, Any]]
+    documents: dict[str, list[dict[str, Any]]]
 
 
 class MilvusVectorRepository:
@@ -69,12 +83,11 @@ class MilvusVectorRepository:
         self.metadata_cache_ttl_seconds = max(0.0, metadata_cache_ttl_seconds)
         self._ready = False
         self._ready_lock = threading.Lock()
-        self._keyword_rows: list[dict[str, Any]] | None = None
-        self._keyword_rows_cached_at = 0.0
-        self._keyword_rows_lock = threading.Lock()
-        self._institutions: list[dict[str, str]] | None = None
-        self._institutions_cached_at = 0.0
-        self._institutions_lock = threading.Lock()
+        self._corpus: _Corpus | None = None
+        self._corpus_checked_at = 0.0
+        self._corpus_version = 0
+        self._corpus_lock = threading.Lock()
+        self._corpus_load_lock = threading.Lock()
 
     def _get_client(self) -> MilvusClient:
         if self.client is None:
@@ -320,12 +333,7 @@ class MilvusVectorRepository:
             client = self._get_client()
             client.upsert(collection_name=self.collection, data=rows)
             client.flush(collection_name=self.collection)
-            with self._keyword_rows_lock:
-                self._keyword_rows = None
-                self._keyword_rows_cached_at = 0.0
-            with self._institutions_lock:
-                self._institutions = None
-                self._institutions_cached_at = 0.0
+            self._invalidate_corpus()
 
     async def upsert(self, records: list[VectorRecord]) -> None:
         await self._ensure_ready()
@@ -339,12 +347,7 @@ class MilvusVectorRepository:
         client = self._get_client()
         client.delete(collection_name=self.collection, filter=expression)
         client.flush(collection_name=self.collection)
-        with self._keyword_rows_lock:
-            self._keyword_rows = None
-            self._keyword_rows_cached_at = 0.0
-        with self._institutions_lock:
-            self._institutions = None
-            self._institutions_cached_at = 0.0
+        self._invalidate_corpus()
 
     async def delete_document(self, document_id: str, document_version: str) -> None:
         await self._ensure_ready()
@@ -387,29 +390,48 @@ class MilvusVectorRepository:
             anns_field="vector",
             filter=self._build_filter(filters, as_of_date),
             limit=limit,
-            output_fields=[
-                "chunk_id",
-                "document_id",
-                "document_version",
-                "content",
-                "metadata",
-            ],
+            output_fields=["chunk_id"],
             search_params=self._search_params(limit),
         )
-        results: list[VectorSearchResult] = []
-        for hit in hits[0] if hits else []:
-            entity = hit.get("entity", {})
-            chunk_id = str(hit.get("id") or entity.get("chunk_id"))
-            results.append(
-                VectorSearchResult(
-                    chunk_id=chunk_id,
-                    document_id=str(entity.get("document_id", "")),
-                    content=str(entity.get("content", "")),
-                    metadata=entity.get("metadata", {}),
-                    score=float(hit.get("distance", hit.get("score", 0.0))),
-                )
+        found = [
+            (
+                str(hit.get("id") or hit.get("entity", {}).get("chunk_id")),
+                float(hit.get("distance", hit.get("score", 0.0))),
             )
-        return results
+            for hit in (hits[0] if hits else [])
+        ]
+        rows = self._rows_by_id(client, [chunk_id for chunk_id, _ in found])
+        return [
+            VectorSearchResult(
+                chunk_id=chunk_id,
+                document_id=str(rows[chunk_id].get("document_id", "")),
+                content=str(rows[chunk_id].get("content", "")),
+                metadata=rows[chunk_id].get("metadata") or {},
+                score=score,
+            )
+            for chunk_id, score in found
+            if chunk_id in rows
+        ]
+
+    def _rows_by_id(self, client: MilvusClient, chunk_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Chunks by id, from the keyword snapshot where it has them.
+
+        Reading 300 texts out of the search answer took longer than the search
+        itself. Chunks written since the last refresh are read from Milvus.
+        """
+
+        chunks = self._current_corpus().chunks
+        rows = {chunk_id: chunks[chunk_id] for chunk_id in chunk_ids if chunk_id in chunks}
+        missing = [chunk_id for chunk_id in chunk_ids if chunk_id not in rows]
+        if missing:
+            for row in client.query(
+                collection_name=self.collection,
+                filter=f"chunk_id in {json.dumps(missing, ensure_ascii=False)}",
+                output_fields=["chunk_id", "document_id", "metadata", "content"],
+                limit=len(missing),
+            ):
+                rows[str(row.get("chunk_id", ""))] = row
+        return rows
 
     def _exact_filtered_search_sync(
         self,
@@ -471,32 +493,53 @@ class MilvusVectorRepository:
             as_of_date,
         )
 
-    def _keyword_search_sync(
-        self,
-        query: str,
-        filters: list[MetadataFilter],
-        limit: int,
-        as_of_date: date | None,
-    ) -> list[VectorSearchResult]:
+    def _invalidate_corpus(self) -> None:
+        with self._corpus_lock:
+            self._corpus = None
+            self._corpus_version += 1
+
+    def _corpus_fingerprint(self) -> tuple[int, int] | None:
+        """Two cheap counters that move whenever another process writes.
+
+        The entity count drops on a delete; the stored row count grows on an
+        upsert, even one that replaces chunks one for one.
+        """
+
         client = self._get_client()
-        # Milvus scalar query is relatively expensive and the previous code
-        # transferred the whole corpus on every request. Cache the lexical
-        # rows in the process; ingestion invalidates this cache. Filtering is
-        # applied locally so institution/date scoped queries remain correct.
-        with self._keyword_rows_lock:
-            rows = self._keyword_rows
-            cached_at = self._keyword_rows_cached_at
-        cache_fresh = (
-            rows is not None
-            and (
-                self.metadata_cache_ttl_seconds == 0.0
-                or monotonic() - cached_at < self.metadata_cache_ttl_seconds
+        try:
+            counted = client.query(
+                collection_name=self.collection, filter="", output_fields=["count(*)"]
             )
-        )
-        if not cache_fresh:
-            logger.debug("keyword_rows_cache_refresh collection=%s", self.collection)
-            loaded_rows = self._query_all_sync(
-                client,
+            stats = client.get_collection_stats(collection_name=self.collection)
+            return int(counted[0]["count(*)"]), int(stats["row_count"])
+        except Exception:
+            logger.debug("corpus_fingerprint_unavailable", exc_info=True)
+            return None
+
+    def _load_corpus(self) -> _Corpus:
+        """Read and index the collection once; concurrent callers share one load."""
+
+        with self._corpus_load_lock:
+            with self._corpus_lock:
+                corpus = self._corpus
+                fresh = self._corpus_is_fresh()
+                version = self._corpus_version
+            if corpus is not None and fresh:
+                return corpus
+            fingerprint = self._corpus_fingerprint()
+            if (
+                corpus is not None
+                and fingerprint is not None
+                and corpus.fingerprint == fingerprint
+                and monotonic() - corpus.loaded_at < self.metadata_cache_ttl_seconds * _MAX_CHECKS
+            ):
+                with self._corpus_lock:
+                    if version == self._corpus_version:
+                        self._corpus_checked_at = monotonic()
+                return corpus
+            logger.debug("corpus_load collection=%s", self.collection)
+            rows = self._query_all_sync(
+                self._get_client(),
                 filter_expression="",
                 output_fields=[
                     "chunk_id",
@@ -506,24 +549,64 @@ class MilvusVectorRepository:
                     "metadata",
                 ],
             )
-            with self._keyword_rows_lock:
-                if not self._keyword_rows or not cache_fresh:
-                    self._keyword_rows = loaded_rows
-                    self._keyword_rows_cached_at = monotonic()
-                rows = self._keyword_rows
+            documents: dict[str, list[dict[str, Any]]] = {}
+            for row in rows:
+                documents.setdefault(str(row.get("document_id", "")), []).append(row)
+            corpus = _Corpus(
+                index=KeywordIndex(rows),
+                institutions=self._institutions_in(rows),
+                fingerprint=fingerprint,
+                loaded_at=monotonic(),
+                chunks={str(row.get("chunk_id", "")): row for row in rows},
+                documents=documents,
+            )
+            with self._corpus_lock:
+                # An ingestion that finished during the load makes this
+                # snapshot stale, so keep it for this caller only.
+                if version == self._corpus_version:
+                    self._corpus = corpus
+                    self._corpus_checked_at = monotonic()
+            return corpus
 
-        rows = [
-            row
-            for row in rows
-            if self._row_matches_filters(row, filters, as_of_date)
-        ]
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for row in rows:
-            metadata = row.get("metadata") or {}
-            score = _lexical_score(query, str(row.get("content", "")), metadata)
-            if score > 0.0:
-                scored.append((score, row))
-        scored.sort(key=lambda item: (-item[0], str(item[1].get("chunk_id", ""))))
+    def _corpus_is_fresh(self) -> bool:
+        return self._corpus is not None and (
+            self.metadata_cache_ttl_seconds == 0.0
+            or monotonic() - self._corpus_checked_at < self.metadata_cache_ttl_seconds
+        )
+
+    def _refresh_corpus(self) -> None:
+        try:
+            self._load_corpus()
+        except Exception:
+            logger.exception("corpus_refresh_failed collection=%s", self.collection)
+
+    def _current_corpus(self) -> _Corpus:
+        with self._corpus_lock:
+            corpus = self._corpus
+            fresh = self._corpus_is_fresh()
+        if corpus is None:
+            return self._load_corpus()
+        if not fresh and not self._corpus_load_lock.locked():
+            # Rows written by another worker show up after the refresh. The
+            # current question is answered from the last snapshot instead of
+            # waiting for the whole corpus to be read again.
+            threading.Thread(target=self._refresh_corpus, daemon=True).start()
+        return corpus
+
+    def _keyword_search_sync(
+        self,
+        query: str,
+        filters: list[MetadataFilter],
+        limit: int,
+        as_of_date: date | None,
+    ) -> list[VectorSearchResult]:
+        index = self._current_corpus().index
+        accept = None
+        if filters or as_of_date is not None:
+
+            def accept(row: dict[str, Any]) -> bool:
+                return self._row_matches_filters(row, filters, as_of_date)
+
         return [
             VectorSearchResult(
                 chunk_id=str(row.get("chunk_id", "")),
@@ -532,7 +615,7 @@ class MilvusVectorRepository:
                 metadata=row.get("metadata") or {},
                 score=float(score),
             )
-            for score, row in scored[:limit]
+            for score, row in index.search(query, limit, accept)
         ]
 
     def _row_matches_filters(
@@ -595,13 +678,12 @@ class MilvusVectorRepository:
         if not seed_chunk_ids or radius <= 0 or limit <= 0:
             return []
         client = self._get_client()
-        seed_literal = json.dumps(seed_chunk_ids, ensure_ascii=False)
-        seed_rows = client.query(
-            collection_name=self.collection,
-            filter=f"chunk_id in {seed_literal}",
-            output_fields=["chunk_id", "document_id", "metadata", "content"],
-            limit=len(seed_chunk_ids),
-        )
+        corpus = self._current_corpus()
+        found = self._rows_by_id(client, seed_chunk_ids)
+        # Neighbours of the best hit must come first, because the list is cut
+        # at the limit.
+        seed_rows = [found[chunk_id] for chunk_id in seed_chunk_ids if chunk_id in found]
+        in_memory = all(chunk_id in corpus.chunks for chunk_id in seed_chunk_ids)
         seed_positions: dict[tuple[str, int], int] = {}
         document_ids: set[str] = set()
         for rank, row in enumerate(seed_rows):
@@ -618,13 +700,17 @@ class MilvusVectorRepository:
 
         if not document_ids:
             return []
-        document_literal = json.dumps(sorted(document_ids), ensure_ascii=False)
-        rows = client.query(
-            collection_name=self.collection,
-            filter=f"document_id in {document_literal}",
-            output_fields=["chunk_id", "document_id", "metadata", "content"],
-            limit=min(16384, max(limit * 4, 1000)),
-        )
+        if in_memory:
+            rows = [row for document_id in document_ids for row in corpus.documents[document_id]]
+        else:
+            # A seed newer than the snapshot: its neighbours may be new too.
+            document_literal = json.dumps(sorted(document_ids), ensure_ascii=False)
+            rows = client.query(
+                collection_name=self.collection,
+                filter=f"document_id in {document_literal}",
+                output_fields=["chunk_id", "document_id", "metadata", "content"],
+                limit=min(16384, max(limit * 4, 1000)),
+            )
         ranked: list[tuple[int, int, str, dict[str, Any]]] = []
         for row in rows:
             metadata = row.get("metadata") or {}
@@ -674,13 +760,8 @@ class MilvusVectorRepository:
             limit,
         )
 
-    def _list_institutions_sync(self) -> list[dict[str, str]]:
-        client = self._get_client()
-        rows = self._query_all_sync(
-            client,
-            filter_expression="",
-            output_fields=["metadata"],
-        )
+    @staticmethod
+    def _institutions_in(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
         values: dict[str, dict[str, str]] = {}
         for row in rows:
             metadata = row.get("metadata") or {}
@@ -704,17 +785,5 @@ class MilvusVectorRepository:
 
     async def list_institutions(self) -> list[dict[str, str]]:
         await self._ensure_ready()
-        with self._institutions_lock:
-            cached = self._institutions
-            cached_at = self._institutions_cached_at
-        if cached is not None and (
-            self.metadata_cache_ttl_seconds == 0.0
-            or monotonic() - cached_at < self.metadata_cache_ttl_seconds
-        ):
-            logger.debug("institutions_cache_hit collection=%s", self.collection)
-            return [dict(item) for item in cached]
-        institutions = await asyncio.to_thread(self._list_institutions_sync)
-        with self._institutions_lock:
-            self._institutions = institutions
-            self._institutions_cached_at = monotonic()
-        return [dict(item) for item in institutions]
+        corpus = await asyncio.to_thread(self._current_corpus)
+        return [dict(item) for item in corpus.institutions]
