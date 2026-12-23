@@ -1,0 +1,38 @@
+name: Docker Build
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.image.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: backend
+            context: Backend
+            file: Backend/Dockerfile
+          - name: frontend
+            context: Frontend
+            file: Frontend/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image without publishing it
+        run: |
+          start=$(date +%s)
+          docker build -t "check:${{ matrix.image.name }}" -f "${{ matrix.image.file }}" "${{ matrix.image.context }}"
+          size=$(docker image inspect "check:${{ matrix.image.name }}" --format '{{.Size}}')
+          echo "${{ matrix.image.name }}: $(( $(date +%s) - start )) s, $(( size / 1000000 )) MB" | tee -a "$GITHUB_STEP_SUMMARY"

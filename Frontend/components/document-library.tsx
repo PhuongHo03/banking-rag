@@ -355,6 +355,7 @@ export function DocumentLibrary({
             <input
               ref={fileInputRef}
               type="file"
+        aria-label="Chọn tệp để tải lên"
               className="sr-only"
               accept={DOCUMENT_ACCEPT}
               onChange={handleFileChange}
