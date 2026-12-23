@@ -102,6 +102,7 @@ export function PromptForm({
       <input
         ref={fileInputRef}
         type="file"
+        aria-label="Đính kèm tài liệu"
         className="sr-only"
         accept=".pdf,.docx,.txt,.md,.csv,.json,.html,.htm,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/csv,application/json,text/html"
         onChange={handleFileChange}
