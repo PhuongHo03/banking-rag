@@ -1638,7 +1638,9 @@ class RagService:
             ],
             "candidate_limit": request.candidate_k or self.settings.candidate_k,
         }
-        embedding_vector = await self.embedding.embed(embedding_query)
+        embedding_vector = await self.embedding.embed(
+            self.settings.embedding_query_prefix + embedding_query
+        )
         candidate_limit = request.candidate_k or self.settings.candidate_k
         applied_filters = filters
         relaxation_reason: str | None = None
@@ -1843,6 +1845,9 @@ class RagService:
             rerank_status = "degraded"
         else:
             rerank_status = "ok"
+            if not self.settings.rerank_reorders_candidates:
+                position = {chunk.chunk_id: index for index, chunk in enumerate(rerank_input)}
+                ranked_head.sort(key=lambda chunk: position[chunk.chunk_id])
         ranked_ids = {chunk.chunk_id for chunk in ranked_head}
         ranked_chunks = ranked_head + [
             chunk for chunk in retrieved_chunks if chunk.chunk_id not in ranked_ids
